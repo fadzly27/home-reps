@@ -1,29 +1,25 @@
-/* Home Reps — core app: storage, theme, Today, Workout, Rest, Complete, Progress, Measure, Settings.
- * Meals and Add Food live in meals.js, which plugs into HR.RENDER / HR.ACTIONS. */
+/* Home Reps — core app: storage, theme, Today, Workout, Rest, Complete, Progress, Measure, Settings. */
 (function () {
   'use strict';
 
-  var VERSION = '1.3.0';
-  var EX = window.HR_EX, PROGRAM = window.HR_PROGRAM, LEVEL = window.HR_LEVEL, DEMO = window.HR_DEMO;
+  var VERSION = '1.6.0';
+  var EX = window.HR_EX, CATS = window.HR_CATS, BYCAT = window.HR_BYCAT, PROGRAM = window.HR_PROGRAM, MODES = window.HR_MODES, MODE_ORDER = window.HR_MODE_ORDER, LEVEL = window.HR_LEVEL, DEMO = window.HR_DEMO;
   var HR = window.HR = {};
 
   /* =========================================================
      Storage
      ========================================================= */
   var KEYS = {
-    profile: 'hr-profile', settings: 'hr-settings', levels: 'hr-levels', sessions: 'hr-sessions',
-    active: 'hr-active', measure: 'hr-measure', meals: 'hr-meals', foods: 'hr-foods', favs: 'hr-favs'
+    settings: 'hr-settings', levels: 'hr-levels', sessions: 'hr-sessions',
+    active: 'hr-active', plan: 'hr-plan', measure: 'hr-measure'
   };
   var DEFAULTS = {
-    profile: function () { return { sex: 'm', age: 24, heightCm: 175, activity: 'light' }; },
-    settings: function () { return { theme: 'auto', kcalTarget: null, proteinTarget: null, onboarded: false }; },
+    settings: function () { return { theme: 'auto', onboarded: false }; },
     levels: function () { return {}; },
     sessions: function () { return []; },
     active: function () { return null; },
-    measure: function () { return []; },
-    meals: function () { return {}; },
-    foods: function () { return {}; },
-    favs: function () { return []; }
+    plan: function () { return null; },
+    measure: function () { return []; }
   };
   var S = HR.S = {};
 
@@ -35,7 +31,7 @@
     Object.keys(KEYS).forEach(function (k) {
       var v = load(KEYS[k], null), d = DEFAULTS[k]();
       if (v == null || (Array.isArray(d) !== Array.isArray(v)) || (d && typeof d === 'object' && typeof v !== 'object')) v = d;
-      if (k === 'profile' || k === 'settings') { for (var f in d) if (!(f in v)) v[f] = d[f]; }
+      if (k === 'settings') { for (var f in d) if (!(f in v)) v[f] = d[f]; }
       S[k] = v;
     });
   }
@@ -124,34 +120,62 @@
   }
 
   /* =========================================================
-     Targets (Mifflin-St Jeor − 300 kcal, 1.6 g/kg protein)
-     ========================================================= */
-  var ACTIVITY = { sedentary: [1.2, 'Sedentary'], light: [1.375, 'Light'], moderate: [1.55, 'Moderate'], active: [1.725, 'Active'] };
-  function latestWeight() { var m = S.measure; return m.length ? m[m.length - 1].weightKg : 70; }
-  function calcTargets() {
-    var p = S.profile, w = latestWeight();
-    var bmr = 10 * w + 6.25 * p.heightCm - 5 * p.age + (p.sex === 'f' ? -161 : 5);
-    var tdee = bmr * (ACTIVITY[p.activity] || ACTIVITY.light)[0];
-    return { kcal: Math.max(1500, Math.round((tdee - 300) / 10) * 10), protein: Math.round(1.6 * w) };
-  }
-  function recalcTargets() {
-    var t = calcTargets();
-    S.settings.kcalTarget = t.kcal; S.settings.proteinTarget = t.protein; save('settings');
-    return t;
-  }
-  HR.targets = function () {
-    if (!S.settings.kcalTarget || !S.settings.proteinTarget) recalcTargets();
-    return { kcal: S.settings.kcalTarget, protein: S.settings.proteinTarget };
-  };
-
-  /* =========================================================
      Training logic
      ========================================================= */
   function levelOf(id) { var l = S.levels[id]; return l && l.level ? l.level : 1; }
-  function restFor(level) { return level >= 5 ? 45 : 60; }
+  function modeOf(k) { return MODES[k] || MODES.A; }
+  function modeLabel(k) { return MODES[k] ? MODES[k].label : 'Session ' + k; }
+  function setsFor(ex, modeKey) { var cap = modeOf(modeKey).setsCap; return cap ? Math.min(ex.sets, cap) : ex.sets; }
+  function restFor(level, modeKey) {
+    var base = level >= 5 ? 45 : 60, cap = modeOf(modeKey).restCap;
+    return cap ? Math.min(base, cap) : base;
+  }
   function doneSessions() { return S.sessions.filter(function (s) { return s.exercises && s.exercises.length; }); }
   function lastSession() { var d = doneSessions(); return d.length ? d[d.length - 1] : null; }
-  function nextType() { var l = lastSession(); return l && l.type === 'A' ? 'B' : 'A'; }
+  function nextType() {
+    var d = doneSessions();
+    for (var i = d.length - 1; i >= 0; i--) {
+      if (d[i].type === 'A') return 'B';
+      if (d[i].type === 'B') return 'A';
+    }
+    return 'A';
+  }
+  function recentExIds(nSessions) {
+    var d = doneSessions(), out = {};
+    for (var i = Math.max(0, d.length - (nSessions || 2)); i < d.length; i++) {
+      (d[i].exercises || []).forEach(function (r) { out[r.id] = true; });
+    }
+    return out;
+  }
+  function generateLineup(modeKey, avoidList) {
+    var m = modeOf(modeKey);
+    if (m.kind === 'fixed') return m.list.slice();
+    var recent = recentExIds(2), avoid = {}, picked = [], list = [];
+    (avoidList || []).forEach(function (id) { avoid[id] = true; });
+    m.slots.forEach(function (slot) {
+      var all = BYCAT(slot).filter(function (id) { return picked.indexOf(id) < 0; });
+      if (!all.length) return;
+      var t1 = all.filter(function (id) { return !recent[id] && !avoid[id]; });
+      var t2 = all.filter(function (id) { return !avoid[id]; });
+      var t3 = all.filter(function (id) { return !recent[id]; });
+      var pool = t1.length ? t1 : (t2.length ? t2 : (t3.length ? t3 : all));
+      var choice = pool[Math.floor(Math.random() * pool.length)];
+      picked.push(choice);
+      list.push(choice);
+    });
+    return list;
+  }
+  function ensurePlan() {
+    var t = todayKey(), p = S.plan;
+    var valid = p && p.date === t && MODES[p.mode] && Array.isArray(p.list) && p.list.length &&
+      p.list.every(function (id) { return !!EX[id]; });
+    if (!valid) {
+      var def = nextType();
+      S.plan = { date: t, mode: def, list: generateLineup(def, []) };
+      save('plan');
+    }
+    return S.plan;
+  }
   function weekCount(k) {
     var mon = mondayOf(k);
     return doneSessions().filter(function (s) { return mondayOf(s.date) === mon; }).length;
@@ -166,9 +190,9 @@
     }
     return null;
   }
-  function targetsFor(id, level) {
-    var ex = EX[id], last = lastRecord(id, level), t = [];
-    for (var i = 0; i < ex.sets; i++) {
+  function targetsFor(id, level, setCount) {
+    var ex = EX[id], last = lastRecord(id, level), t = [], n = setCount || ex.sets;
+    for (var i = 0; i < n; i++) {
       var prev = last && last.reps[i] != null ? last.reps[i] : null;
       t.push(prev == null ? ex.min : clamp(prev + ex.step, ex.min, ex.max));
     }
@@ -178,8 +202,9 @@
     if (ex.unit === 'sec') return n + ' s';
     return n + ' reps' + (ex.perSide ? ' per ' + ex.perSide : '');
   }
-  function rangeText(ex) {
-    return ex.sets + ' × ' + ex.min + '–' + ex.max + (ex.unit === 'sec' ? ' s' : '') + (ex.perSide ? ' /' + ex.perSide : '');
+  function rangeText(ex, setCount) {
+    var s = setCount || ex.sets;
+    return s + ' × ' + ex.min + '–' + ex.max + (ex.unit === 'sec' ? ' s' : '') + (ex.perSide ? ' /' + ex.perSide : '');
   }
   function levelPill(id) {
     var l = levelOf(id);
@@ -225,7 +250,7 @@
   /* =========================================================
      Navigation
      ========================================================= */
-  var TABS = ['today', 'meals', 'progress'];
+  var TABS = ['today', 'progress'];
   var RENDER = HR.RENDER = {};
   var ACTIONS = HR.ACTIONS = {};
   var current = 'today', currentOpts = {};
@@ -233,7 +258,6 @@
 
   function go(name, opts) {
     if (name !== 'rest' && name !== 'workout') stopTick();
-    if (current === 'addfood' && name !== 'addfood' && HR.leaveAddFood) HR.leaveAddFood();
     current = name; currentOpts = opts || {};
     Array.prototype.forEach.call(document.querySelectorAll('.screen'), function (s) { s.classList.toggle('active', s.id === 's-' + name); });
     var isTab = TABS.indexOf(name) >= 0;
@@ -249,26 +273,127 @@
   var GEAR = '<svg viewBox="0 0 24 24"><path d="M19.4 13a7.7 7.7 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.7 7.7 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.6 7.6 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.6 7.6 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>';
 
   /* =========================================================
-     Today
+     Today & Swap
      ========================================================= */
+  var SWAP_IC = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h11l-3-3m3 3-3 3M17 17H6l3 3m-3-3 3-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
   RENDER.today = function () {
-    var t = todayKey(), done = weekCount(t), type = S.active ? S.active.type : nextType();
-    var wd = (new Date().getDay() + 6) % 7; // Mon = 0
+    var t = todayKey(), done = weekCount(t), wd = (new Date().getDay() + 6) % 7; // Mon = 0
+    var plan = S.active ? null : ensurePlan();
+    var modeKey = S.active ? S.active.type : plan.mode;
+    var mode = modeOf(modeKey);
+    var list = S.active ? S.active.exercises.map(function (r) { return r.id; }) : plan.list;
+    var isCustomFixed = !S.active && mode.kind === 'fixed' && list.join(',') !== mode.list.join(',');
+
     var html = '<div class="topbar"><span class="eyebrow">' + esc(longDate(t)) + '</span><button class="icon-btn" data-act="go" data-to="settings" aria-label="Settings">' + GEAR + '</button></div>' +
       '<h1 class="large-title">Today</h1>';
     if (wd >= 3 && done === 0) html += '<div class="banner">Still time this week. One session today is a win. 💪</div>';
     html += '<div class="card"><div class="bar-head"><b>' + done + ' of 3 sessions</b><span class="muted">this week</span></div><div class="quota">' +
       [0, 1, 2].map(function (i) { return '<i class="' + (i < done ? 'on' : '') + '"></i>'; }).join('') + '</div>' +
       (done >= 3 ? '<div class="note" style="margin:8px 0 0">Week done. Extra sessions are optional.</div>' : '') + '</div>';
-    html += '<div class="card"><div class="session-head"><h2>Session ' + type + '</h2><span class="muted small">≈ 30 min</span></div><ul class="ex-list">' +
-      PROGRAM[type].map(function (id, i) {
-        var ex = EX[id], l = levelOf(id);
-        return '<li><span class="n">' + (i + 1) + '</span><span class="nm">' + esc(ex.name) + '</span><span class="sr">' + rangeText(ex) + '</span><span class="pill' + (l > 1 ? ' accent' : '') + '">' + (l >= 5 ? 'Max' : 'L' + l) + '</span></li>';
-      }).join('') + '</ul></div>';
-    html += '<button class="btn-primary huge" data-act="start">' + (S.active ? 'Resume Session ' + type : 'Start Session ' + type) + '</button>';
-    var tot = HR.mealTotals ? HR.mealTotals(t) : { kcal: 0 }, tg = HR.targets();
-    html += '<div style="height:12px"></div><button class="kcal-line" data-act="tab" data-tab="meals"><span>🍽️</span><div class="bar kcal"><i style="width:' + clamp(tot.kcal / tg.kcal * 100, 0, 100) + '%"></i></div><span><b>' + fmt(tot.kcal) + '</b> / ' + fmt(tg.kcal) + ' kcal</span><span class="chev"></span></button>';
+
+    if (!S.active) {
+      html += '<div class="mode-strip" role="tablist" aria-label="Workout mode">' + MODE_ORDER.map(function (k) {
+        return '<button data-act="mode" data-m="' + k + '" class="' + (k === modeKey ? 'on' : '') + '">' + esc(MODES[k].short) + '</button>';
+      }).join('') + '</div>';
+    }
+
+    html += '<div class="card"><div class="session-head"><div><h2>' + esc(modeLabel(modeKey)) + '</h2><span class="muted small">≈ ' + mode.mins + ' min' + (modeKey === 'Express' ? ' · 2 sets · 45s rest' : '') + '</span></div>' +
+      (!S.active && mode.kind === 'gen' ? '<button class="mini-btn" data-act="shuffle">↻ Shuffle</button>' : '') +
+      (isCustomFixed ? '<button class="mini-btn" data-act="resetplan">Reset</button>' : '') +
+      '</div><ul class="ex-list">' +
+      list.map(function (id, i) {
+        var ex = EX[id], l = levelOf(id), sc = setsFor(ex, modeKey);
+        return '<li><button class="ex-hit" data-act="preview" data-id="' + id + '"><span class="n">' + (i + 1) + '</span><span class="nm">' + esc(ex.name) + '</span><span class="sr">' + rangeText(ex, sc) + '</span><span class="pill' + (l > 1 ? ' accent' : '') + '">' + (l >= 5 ? 'Max' : 'L' + l) + '</span></button>' +
+          (!S.active ? '<button class="swap-btn" data-act="swap-open" data-ctx="plan" data-idx="' + i + '" aria-label="Swap ' + esc(ex.name) + '">' + SWAP_IC + '</button>' : '') +
+          '</li>';
+      }).join('') + '</ul>' +
+      (!S.active ? '<div class="list-hint">Tap an exercise for How To · tap ⇄ to swap</div>' : '') + '</div>';
+
+    html += '<button class="btn-primary huge" data-act="start">' + (S.active ? 'Resume ' + esc(modeLabel(modeKey)) : 'Start ' + esc(modeLabel(modeKey))) + '</button>';
     $('s-today').innerHTML = html;
+  };
+
+  ACTIONS.mode = function (b) {
+    if (S.active) return;
+    var k = b.dataset.m;
+    if (!MODES[k]) return;
+    S.plan = { date: todayKey(), mode: k, list: generateLineup(k, []) };
+    save('plan');
+    rerender();
+  };
+  ACTIONS.shuffle = function () {
+    if (S.active) return;
+    var p = ensurePlan();
+    S.plan = { date: todayKey(), mode: p.mode, list: generateLineup(p.mode, p.list) };
+    save('plan');
+    rerender();
+    toast('Shuffled ' + modeLabel(p.mode));
+  };
+  ACTIONS.resetplan = function () {
+    if (S.active) return;
+    var p = ensurePlan();
+    S.plan = { date: todayKey(), mode: p.mode, list: generateLineup(p.mode, []) };
+    save('plan');
+    rerender();
+    toast('Reset to default ' + modeLabel(p.mode));
+  };
+  ACTIONS.preview = function (b) { go('howto', { id: b.dataset.id, back: 'today' }); };
+
+  /* ---------- Swap bottom sheet (Today or Active Workout) ---------- */
+  var swapState = { ctx: 'plan', idx: 0, showAll: false };
+  function renderSwapSheet() {
+    var curList = swapState.ctx === 'active'
+      ? S.active.exercises.map(function (r) { return r.id; })
+      : ensurePlan().list;
+    var curId = curList[swapState.idx], curEx = EX[curId];
+    if (!curEx) { closeSheet(); return; }
+    var recent = recentExIds(2);
+    var ids = swapState.showAll ? Object.keys(EX) : BYCAT(curEx.cat);
+    var alts = ids.filter(function (id) { return id === curId || curList.indexOf(id) < 0; });
+    var html = '<div class="sheet-head"><h2>Swap ' + esc(curEx.name) + '</h2><span class="muted small">' + esc(swapState.showAll ? 'All exercises' : CATS[curEx.cat]) + '</span></div>';
+    html += '<div class="card flush">' + alts.map(function (id) {
+      var ex = EX[id], l = levelOf(id), isCur = id === curId, fresh = !recent[id] && !isCur;
+      return '<button class="row' + (isCur ? ' selected' : '') + '" data-act="swap-pick" data-id="' + id + '">' +
+        '<span class="row-main"><span class="row-title">' + esc(ex.name) + (isCur ? ' <span class="pill">current</span>' : (fresh ? ' <span class="pill green">fresh</span>' : '')) + '</span>' +
+        '<span class="row-sub">' + esc(ex.muscles.join(' · ')) + (swapState.showAll ? ' · ' + esc(CATS[ex.cat]) : '') + '</span></span>' +
+        '<span class="pill' + (l > 1 ? ' accent' : '') + '">' + (l >= 5 ? 'Max' : 'L' + l) + '</span></button>';
+    }).join('') + '</div>';
+    html += '<div class="link-row"><button class="btn-text" data-act="swap-toggle">' + (swapState.showAll ? 'Show ' + esc(CATS[curEx.cat]) + ' only' : 'Browse all 30 exercises') + '</button></div>';
+    openSheet(html);
+  }
+  ACTIONS['swap-open'] = function (b) {
+    swapState = { ctx: b.dataset.ctx || 'plan', idx: Number(b.dataset.idx), showAll: false };
+    renderSwapSheet();
+  };
+  ACTIONS['swap-toggle'] = function () {
+    swapState.showAll = !swapState.showAll;
+    renderSwapSheet();
+  };
+  ACTIONS['swap-pick'] = function (b) {
+    var newId = b.dataset.id;
+    if (!EX[newId]) return;
+    if (swapState.ctx === 'active' && S.active) {
+      var a = S.active, cur = a.exercises[swapState.idx];
+      if (cur.id === newId) { closeSheet(); return; }
+      var l = levelOf(newId), sc = setsFor(EX[newId], a.type);
+      a.exercises[swapState.idx] = { id: newId, level: l, target: targetsFor(newId, l, sc), reps: [], restSec: restFor(l, a.type) };
+      a.setIndex = 0;
+      wo.key = ''; wo.hold = null;
+      save('active');
+      closeSheet();
+      rerender();
+      toast('Swapped to ' + EX[newId].name);
+      return;
+    }
+    var p = ensurePlan();
+    if (p.list[swapState.idx] !== newId) {
+      p.list[swapState.idx] = newId;
+      save('plan');
+      toast('Swapped to ' + EX[newId].name);
+    }
+    closeSheet();
+    rerender();
   };
 
   ACTIONS.start = function () {
@@ -284,10 +409,14 @@
   };
   function beginSession() {
     unlockAudio();
-    var type = nextType();
+    var p = ensurePlan();
+    var type = p.mode;
     S.active = {
-      id: newId(), type: type, date: todayKey(), startedAt: Date.now(), exIndex: 0, setIndex: 0, restEndsAt: null, restTotal: 60,
-      exercises: PROGRAM[type].map(function (id) { var l = levelOf(id); return { id: id, level: l, target: targetsFor(id, l), reps: [], restSec: restFor(l) }; })
+      id: newId(), type: type, date: todayKey(), startedAt: Date.now(), exIndex: 0, setIndex: 0, restEndsAt: null, restTotal: restFor(1, type),
+      exercises: p.list.map(function (id) {
+        var l = levelOf(id), sc = setsFor(EX[id], type);
+        return { id: id, level: l, target: targetsFor(id, l, sc), reps: [], restSec: restFor(l, type) };
+      })
     };
     save('active');
     requestWake();
@@ -303,18 +432,18 @@
   RENDER.workout = function () {
     var a = S.active;
     if (!a) { go('today'); return; }
-    var rec = curRec(), ex = EX[rec.id], set = a.setIndex, key = a.id + ':' + a.exIndex + ':' + set;
+    var rec = curRec(), ex = EX[rec.id], set = a.setIndex, totalSets = rec.target.length, key = a.id + ':' + a.exIndex + ':' + set + ':' + rec.id;
     if (wo.key !== key) { wo.key = key; wo.val = rec.target[set]; wo.hold = null; }
     var last = lastRecord(rec.id);
-    var nextTxt = set + 1 < ex.sets ? 'Set ' + (set + 2) + ' of ' + ex.sets :
+    var nextTxt = set + 1 < totalSets ? 'Set ' + (set + 2) + ' of ' + totalSets :
       (a.exIndex + 1 < a.exercises.length ? EX[a.exercises[a.exIndex + 1].id].name : 'Finish');
     var isHold = ex.unit === 'sec';
-    var html = '<div class="wo-top"><button class="nav-btn" data-act="end">End</button><span class="mid">Session ' + a.type + ' · ' + (a.exIndex + 1) + '/' + a.exercises.length + '</span><span class="time" id="elapsed">' + mmss((Date.now() - a.startedAt) / 1000) + '</span></div>' +
+    var html = '<div class="wo-top"><button class="nav-btn" data-act="end">End</button><span class="mid">' + esc(modeLabel(a.type)) + ' · ' + (a.exIndex + 1) + '/' + a.exercises.length + '</span><span class="time" id="elapsed">' + mmss((Date.now() - a.startedAt) / 1000) + '</span></div>' +
       '<div class="segbar">' + a.exercises.map(function (r, i) { return '<i class="' + (i < a.exIndex ? 'done' : i === a.exIndex ? 'cur' : '') + '"></i>'; }).join('') + '</div>' +
       '<button class="demo-btn" data-act="howto" aria-label="How to do ' + esc(ex.name) + '">' + DEMO(rec.id) + '<span class="hint">How to ›</span></button>' +
       '<div class="ex-name">' + esc(ex.name) + '</div>' +
-      '<div class="ex-level">' + levelPill(rec.id) + '</div>' +
-      '<div class="card set-card"><div class="set-of">Set ' + (set + 1) + ' of ' + ex.sets + '</div>' +
+      '<div class="ex-level">' + levelPill(rec.id) + ' <button class="pill-btn" data-act="swap-open" data-ctx="active" data-idx="' + a.exIndex + '">⇄ Swap</button></div>' +
+      '<div class="card set-card"><div class="set-of">Set ' + (set + 1) + ' of ' + totalSets + '</div>' +
       '<div class="target">Target: <b>' + unitText(ex, rec.target[set]) + '</b></div>';
     if (isHold && wo.hold) {
       html += '<div class="hold-num" id="hold-num">' + Math.max(0, Math.ceil((wo.hold.endsAt - Date.now()) / 1000)) + '</div><div class="step-unit">seconds left · hold steady</div>';
@@ -350,10 +479,10 @@
   function holdFinished() { var t = wo.hold.target; wo.hold = null; beep(); flash(); logSet(t); }
 
   function logSet(val) {
-    var a = S.active, rec = curRec(), ex = EX[rec.id];
+    var a = S.active, rec = curRec();
     rec.reps[a.setIndex] = val;
     a.setIndex++;
-    if (a.setIndex >= ex.sets) { a.exIndex++; a.setIndex = 0; }
+    if (a.setIndex >= rec.target.length) { a.exIndex++; a.setIndex = 0; }
     if (a.exIndex >= a.exercises.length) { a.exIndex = a.exercises.length - 1; finishSession(false); return; }
     a.restTotal = rec.restSec;
     a.restEndsAt = Date.now() + rec.restSec * 1000;
@@ -363,13 +492,14 @@
 
   ACTIONS.end = function () {
     var a = S.active, doneEx = a.exercises.filter(function (r) { return r.reps.length; }).length;
-    var full = a.exercises.filter(function (r) { return r.reps.length >= EX[r.id].sets; }).length;
-    if (full >= 3) {
-      dialog({ title: 'End session?', text: 'You finished ' + full + ' of 6 exercises. It counts toward this week (no level-ups when ending early).',
+    var full = a.exercises.filter(function (r) { return r.reps.length >= r.target.length; }).length;
+    var minCount = Math.min(3, Math.ceil(a.exercises.length / 2));
+    if (full >= minCount) {
+      dialog({ title: 'End session?', text: 'You finished ' + full + ' of ' + a.exercises.length + ' exercises. It counts toward this week (no level-ups when ending early).',
         buttons: [{ label: 'Save and finish', bold: true, fn: function () { finishSession(true); } },
           { label: 'Discard', danger: true, fn: discardSession }, { label: 'Keep going' }] });
     } else {
-      dialog({ title: 'End session?', text: doneEx ? 'Finish at least 3 exercises for it to count. If you end now, nothing is saved.' : 'Nothing is saved yet.',
+      dialog({ title: 'End session?', text: doneEx ? 'Finish at least ' + minCount + ' exercises for it to count. If you end now, nothing is saved.' : 'Nothing is saved yet.',
         buttons: [{ label: 'Discard', danger: true, fn: discardSession }, { label: 'Keep going', bold: true }] });
     }
   };
@@ -393,7 +523,8 @@
     });
     S.sessions.push(s);
     S.active = null;
-    save('sessions'); save('active'); save('levels');
+    S.plan = null;
+    save('sessions'); save('active'); save('levels'); save('plan');
     releaseWake();
     go('complete', { id: s.id });
   }
@@ -434,7 +565,7 @@
       '<div class="rest-wrap"><div class="ring"><svg viewBox="0 0 240 240"><circle class="track" cx="120" cy="120" r="110" fill="none" stroke-width="12"/>' +
       '<circle class="prog" id="rest-ring" cx="120" cy="120" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="' + RING_C.toFixed(1) + '" stroke-dashoffset="' + (RING_C * (1 - rem / a.restTotal)).toFixed(1) + '"/></svg>' +
       '<div class="center"><div class="num" id="rest-num">' + mmss(Math.ceil(rem)) + '</div><div class="lbl">Rest</div></div></div>' +
-      '<div class="card"><div class="set-of muted small">UP NEXT · SET ' + (set + 1) + ' OF ' + ex.sets + '</div><div style="font-size:20px;font-weight:700;margin:2px 0">' + esc(ex.name) + '</div>' +
+      '<div class="card"><div class="set-of muted small">UP NEXT · SET ' + (set + 1) + ' OF ' + rec.target.length + '</div><div style="font-size:20px;font-weight:700;margin:2px 0">' + esc(ex.name) + '</div>' +
       '<div class="muted small">Target ' + unitText(ex, rec.target[set]) + ' · ' + esc(LEVEL.name(ex, rec.level)) + '</div></div>' +
       '<div class="rest-btns"><button class="btn-secondary" data-act="rest15">+15 sec</button><button class="btn-primary" style="margin:0;min-height:48px" data-act="restskip">Skip</button></div></div>';
     startTick();
@@ -451,7 +582,6 @@
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState !== 'visible') return;
     if (S.active) { requestWake(); if (actx && actx.state === 'suspended') actx.resume(); tick(); }
-    if (HR.rolloverCheck) HR.rolloverCheck();
   });
 
   /* =========================================================
@@ -485,7 +615,7 @@
     if (!s) { go('today'); return; }
     var wk = weekCount(s.date), next = addDays(s.date, 2), nd = parseKey(next);
     var html = '<div class="done-check"><svg viewBox="0 0 48 48"><polyline points="12,25 21,34 37,15"/></svg></div>' +
-      '<h1 class="large-title center-text" style="margin-bottom:4px">Session ' + s.type + ' done</h1>' +
+      '<h1 class="large-title center-text" style="margin-bottom:4px">' + esc(modeLabel(s.type)) + ' done</h1>' +
       '<div class="center-text muted">' + (s.early ? 'Ended early — still counts.' : 'Great work. That’s how it’s done.') + '</div>' +
       '<div class="big-stats"><div class="card"><b>' + mmss(s.durationSec) + '</b><span class="muted small">time</span></div>' +
       '<div class="card"><b>' + wk + ' of 3</b><span class="muted small">sessions this week</span></div></div>';
@@ -501,7 +631,7 @@
       var ex = EX[r.id];
       return '<div class="row"><span class="row-main"><span class="row-title">' + esc(ex.name) + '</span><span class="row-sub">' + (r.level >= 5 ? 'Max' : 'L' + r.level) + ' · ' + esc(LEVEL.name(ex, r.level)) + '</span></span><span class="row-right">' + r.reps.join(' · ') + (ex.unit === 'sec' ? ' s' : '') + '</span></div>';
     }).join('') + '</div>' +
-      '<div class="card" style="margin-top:12px"><b>Next session: ' + DAY[nd.getDay()] + ' ' + shortDate(next) + ' or later</b><div class="muted small">Session ' + (s.type === 'A' ? 'B' : 'A') + ' · rest 1 day in between.</div></div>' +
+      '<div class="card" style="margin-top:12px"><b>Next session: ' + DAY[nd.getDay()] + ' ' + shortDate(next) + ' or later</b><div class="muted small">' + esc(s.type === 'A' ? 'Session B' : (s.type === 'B' ? 'Session A' : 'Session ' + nextType() + ' or Fresh Mix')) + ' · rest 1 day in between.</div></div>' +
       '<button class="btn-primary huge" data-act="go" data-to="today">Done</button>';
     $('s-complete').innerHTML = html;
   };
@@ -509,6 +639,10 @@
   /* =========================================================
      Progress
      ========================================================= */
+  var progCalOffset = 0; // 0 = current month, -1 = previous month, etc.
+  var progShowAllEx = false;
+  var progShowAllLog = false;
+
   function measureDue() {
     var m = S.measure; if (!m.length) return 0;
     return Math.max(0, 14 - daysBetween(m[m.length - 1].date, todayKey()));
@@ -519,52 +653,155 @@
     var w = dw <= -0.4 ? -1 : dw >= 0.4 ? 1 : 0, a = da >= 0.3 ? 1 : da <= -0.3 ? -1 : 0;
     if (w < 0 && a > 0) return 'Waist down, arm up. Recomp is working.';
     if (w < 0 && a === 0) return 'Waist down, arm holding. Fat loss is on track.';
-    if (w < 0 && a < 0) return 'Waist and arm both down. Hit your protein and keep training.';
+    if (w < 0 && a < 0) return 'Waist and arm both down. Keep training consistently.';
     if (w === 0 && a > 0) return 'Arm up, waist steady. You’re building muscle.';
-    if (w > 0 && a > 0) return 'Arm up, but waist up too. Keep calories at your target.';
-    if (w > 0) return 'Waist up a little. Check calories and keep 3 sessions a week.';
-    return weeks >= 4 ? 'Holding steady. Check protein and hit 3 sessions a week.' : 'No big change yet. That’s normal early on. Keep going.';
+    if (w > 0 && a > 0) return 'Arm up, waist up slightly. Stay consistent.';
+    if (w > 0) return 'Waist up a little. Keep hitting 3 sessions a week.';
+    return weeks >= 4 ? 'Holding steady. Keep hitting 3 sessions a week.' : 'No big change yet. That’s normal early on. Keep going.';
   }
-  // Food over the last 7 full days (today is left out because it isn't finished).
-  // Only days with something logged count, so a forgotten day doesn't drag the average down.
-  function foodStats() {
-    var tg = HR.targets(), t = todayKey(), fs = { days: 0, sumK: 0, sumP: 0, kOk: 0, pOk: 0, tgK: tg.kcal, tgP: tg.protein };
-    for (var i = 1; i <= 7; i++) {
-      var k = addDays(t, -i);
-      if (!(S.meals[k] && S.meals[k].length)) continue;
-      var tot = HR.mealTotals(k);
-      fs.days++; fs.sumK += tot.kcal; fs.sumP += tot.protein;
-      if (Math.abs(tot.kcal - tg.kcal) <= tg.kcal * 0.1) fs.kOk++;
-      if (tot.protein >= tg.protein * 0.9) fs.pOk++;
+
+  /* 1. Summary stats & weekly streak */
+  function weekStreak() {
+    var thisMon = mondayOf(todayKey()), streak = 0;
+    var cur = weekCount(thisMon) >= 3 ? thisMon : addDays(thisMon, -7);
+    while (weekCount(cur) >= 3) {
+      streak++;
+      cur = addDays(cur, -7);
+      if (streak > 520) break;
     }
-    fs.avgK = fs.days ? fs.sumK / fs.days : 0;
-    fs.avgP = fs.days ? fs.sumP / fs.days : 0;
-    return fs;
+    return streak;
   }
-  // One extra line that links the body changes to what you ate (needs 3+ logged days).
-  function foodTip(fs, dw, da, n) {
-    if (fs.days < 3) return '';
-    var over = fs.avgK - fs.tgK, lowP = fs.avgP < fs.tgP * 0.9;
-    var waistStuck = n < 2 || dw > -0.4, armStuck = n < 2 || da < 0.3;
-    if (over > fs.tgK * 0.05 && waistStuck) return (n >= 2 ? 'Waist not moving. ' : '') + 'You averaged ' + fmt(over) + ' kcal over target. Eat closer to ' + fmt(fs.tgK) + ' kcal.';
-    if (lowP && armStuck) return (n >= 2 ? 'Arm not growing yet. ' : '') + 'Protein averaged ' + Math.round(fs.avgP) + ' g. Aim for ' + fs.tgP + ' g.';
-    if (lowP) return 'Protein averaged ' + Math.round(fs.avgP) + ' g. Aim for ' + fs.tgP + ' g to keep your muscle.';
-    if (over > fs.tgK * 0.05) return 'Calories averaged ' + fmt(over) + ' kcal over target. Results are fine, but keep an eye on it.';
-    if (fs.avgK < fs.tgK * 0.8) return 'You averaged ' + fmt(fs.tgK - fs.avgK) + ' kcal under target (or some meals weren’t logged). Eating too little can cost muscle.';
-    return 'Food on track: calories and protein near target.';
+  function fmtDurationTotal(sec) {
+    var mins = Math.round(sec / 60);
+    if (mins < 60) return mins + ' min';
+    var h = Math.floor(mins / 60), m = mins % 60;
+    return m ? h + 'h ' + m + 'm' : h + 'h';
   }
-  function foodCard(fs) {
-    if (!fs.days) return '<div class="card"><div class="muted small">Log your meals for a few days to see your averages here.</div></div>';
-    var dK = fs.avgK - fs.tgK;
-    return '<div class="card"><div class="bar-block"><div class="bar-head"><span>Avg <b>' + fmt(fs.avgK) + '</b> / ' + fmt(fs.tgK) + ' kcal</span><span class="muted">' + (Math.abs(dK) < 1 ? 'on target' : (dK > 0 ? '+' : '−') + fmt(Math.abs(dK))) + '</span></div>' +
-      '<div class="bar kcal"><i style="width:' + clamp(fs.avgK / fs.tgK * 100, 0, 100) + '%"></i></div></div>' +
-      '<div class="bar-block"><div class="bar-head"><span>Avg <b>' + Math.round(fs.avgP) + '</b> / ' + fs.tgP + ' g protein</span><span class="muted">' + (fs.avgP >= fs.tgP ? 'done ✓' : '−' + Math.round(fs.tgP - fs.avgP) + ' g') + '</span></div>' +
-      '<div class="bar prot"><i style="width:' + clamp(fs.avgP / fs.tgP * 100, 0, 100) + '%"></i></div></div>' +
-      '<div class="muted small" style="margin-top:12px">On target: calories ' + fs.kOk + ' of ' + fs.days + ' days · protein ' + fs.pOk + ' of ' + fs.days + ' days</div></div>' +
-      '<div class="note">' + plural(fs.days, 'day') + ' logged. Calories on target = within 10%. Protein on target = 90% or more.</div>';
+  function summaryHero() {
+    var d = doneSessions(), totalSec = 0;
+    d.forEach(function (s) { totalSec += (s.durationSec || 0); });
+    var st = weekStreak();
+    return '<div class="metrics">' +
+      '<div class="metric"><div class="k">Sessions</div><div class="v">' + d.length + '</div><div class="d flat">all time</div></div>' +
+      '<div class="metric"><div class="k">Week streak</div><div class="v">' + st + ' <small>wk</small></div><div class="d ' + (st > 0 ? 'good' : 'flat') + '">' + (st > 0 ? '3+/week' : 'goal 3/wk') + '</div></div>' +
+      '<div class="metric"><div class="k">Total time</div><div class="v">' + fmtDurationTotal(totalSec) + '</div><div class="d flat">trained</div></div>' +
+      '</div>';
   }
+
+  /* 2. Monthly activity calendar */
+  function monthCalendar() {
+    var now = new Date(), base = new Date(now.getFullYear(), now.getMonth() + progCalOffset, 1);
+    var y = base.getFullYear(), m = base.getMonth();
+    var firstDow = (base.getDay() + 6) % 7; // Mon = 0
+    var daysInMonth = new Date(y, m + 1, 0).getDate();
+    var tKey = todayKey();
+    var trained = {};
+    doneSessions().forEach(function (s) { trained[s.date] = (trained[s.date] || 0) + 1; });
+    var monthHits = 0, cells = '';
+    for (var b = 0; b < firstDow; b++) cells += '<span class="cal-cell empty"></span>';
+    for (var day = 1; day <= daysInMonth; day++) {
+      var k = y + '-' + pad(m + 1) + '-' + pad(day);
+      var hit = !!trained[k];
+      if (hit) monthHits += trained[k];
+      var cls = 'cal-cell' + (hit ? ' hit' : '') + (k === tKey ? ' today' : '');
+      cells += '<span class="' + cls + '">' + day + '</span>';
+    }
+    var MONTHS_FULL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    return '<div class="card"><div class="cal-head">' +
+      '<button class="cal-nav" data-act="cal-prev" aria-label="Previous month">‹</button>' +
+      '<div class="cal-title"><b>' + MONTHS_FULL[m] + ' ' + y + '</b><span class="muted small">' + plural(monthHits, 'session') + '</span></div>' +
+      '<button class="cal-nav" data-act="cal-next" aria-label="Next month"' + (progCalOffset >= 0 ? ' disabled' : '') + '>›</button>' +
+      '</div><div class="cal-dow"><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span></div>' +
+      '<div class="cal-grid">' + cells + '</div></div>';
+  }
+
+  /* 3. Muscle balance this week */
+  function muscleBalanceCard() {
+    var mon = mondayOf(todayKey()), setsByCat = {};
+    doneSessions().forEach(function (s) {
+      if (mondayOf(s.date) !== mon) return;
+      (s.exercises || []).forEach(function (r) {
+        var ex = EX[r.id];
+        if (!ex) return;
+        setsByCat[ex.cat] = (setsByCat[ex.cat] || 0) + (r.reps ? r.reps.length : 0);
+      });
+    });
+    var shortCat = { legs: 'Legs', hinge: 'Glutes/Hinge', push: 'Chest', pull: 'Back', shoulders: 'Shoulders', arms: 'Arms', core: 'Core' };
+    var cats = Object.keys(CATS), trainedCount = 0;
+    var chips = cats.map(function (c) {
+      var sc = setsByCat[c] || 0;
+      if (sc > 0) trainedCount++;
+      return '<span class="mb-chip' + (sc > 0 ? ' on' : '') + '">' + (sc > 0 ? '✓ ' : '') + esc(shortCat[c] || CATS[c]) + (sc > 0 ? ' · ' + sc + 's' : '') + '</span>';
+    }).join('');
+    return '<div class="card"><div class="bar-head"><b>' + trainedCount + ' of ' + cats.length + ' groups</b><span class="muted small">this week</span></div>' +
+      '<div class="mb-wrap">' + chips + '</div></div>';
+  }
+
+  /* 4. Strength levels & PRs */
+  function exercisePRMap() {
+    var map = {};
+    doneSessions().forEach(function (s) {
+      (s.exercises || []).forEach(function (r) {
+        if (!EX[r.id] || !r.reps || !r.reps.length) return;
+        var best = Math.max.apply(null, r.reps);
+        var cur = map[r.id];
+        if (!cur) map[r.id] = { id: r.id, best: best, sessions: 1, lastDate: s.date };
+        else { cur.best = Math.max(cur.best, best); cur.sessions++; cur.lastDate = s.date; }
+      });
+    });
+    return map;
+  }
+  function strengthLevelsCard() {
+    var prs = exercisePRMap(), ids = Object.keys(prs);
+    if (!ids.length) {
+      return '<div class="card"><div class="muted small">Complete your first workout to track strength levels and personal bests across all 30 exercises.</div></div>';
+    }
+    ids.sort(function (a, b) {
+      var ld = levelOf(b) - levelOf(a);
+      if (ld !== 0) return ld;
+      return prs[b].lastDate.localeCompare(prs[a].lastDate);
+    });
+    var shown = progShowAllEx ? ids : ids.slice(0, 6);
+    var rows = shown.map(function (id) {
+      var ex = EX[id], l = levelOf(id), pr = prs[id];
+      var unit = ex.unit === 'sec' ? ' s' : ' reps';
+      return '<button class="row" data-act="prog-ex" data-id="' + id + '">' +
+        '<span class="row-main"><span class="row-title">' + esc(ex.name) + '</span>' +
+        '<span class="row-sub">Best: ' + pr.best + unit + ' · ' + esc(LEVEL.name(ex, l)) + ' · ' + plural(pr.sessions, 'session') + '</span>' +
+        '<span class="mini-lvl">' + [1, 2, 3, 4].map(function (i) { return '<i class="' + (i <= l ? 'on' : '') + '"></i>'; }).join('') + '</span></span>' +
+        '<span class="pill' + (l > 1 ? ' accent' : '') + '">' + (l >= 5 ? 'Max' : 'L' + l) + '</span><span class="chev"></span></button>';
+    }).join('');
+    var more = ids.length > 6 ? '<button class="row link" data-act="prog-ex-toggle"><span class="row-main"><span class="row-title">' + (progShowAllEx ? 'Show fewer' : 'Show all ' + ids.length + ' trained exercises') + '</span></span></button>' : '';
+    return '<div class="card flush">' + rows + more + '</div>';
+  }
+
+  /* 5. Workout history log */
+  function workoutLogCard() {
+    var d = doneSessions().slice().reverse();
+    if (!d.length) {
+      return '<div class="card"><div class="muted small">Your completed workouts will appear here.</div></div>';
+    }
+    var shown = progShowAllLog ? d : d.slice(0, 6);
+    var rows = shown.map(function (s) {
+      var lu = s.levelUps && s.levelUps.length;
+      return '<button class="row" data-act="sview" data-id="' + esc(s.id) + '">' +
+        '<span class="row-main"><span class="row-title">' + esc(modeLabel(s.type)) + (lu ? ' <span class="pill green">⬆ Level up</span>' : '') + (s.early ? ' <span class="pill">early</span>' : '') + '</span>' +
+        '<span class="row-sub">' + esc(longDate(s.date)) + ' · ' + mmss(s.durationSec || 0) + ' · ' + plural(s.exercises.length, 'exercise') + '</span></span>' +
+        '<span class="chev"></span></button>';
+    }).join('');
+    var more = d.length > 6 ? '<button class="row link" data-act="prog-log-toggle"><span class="row-main"><span class="row-title">' + (progShowAllLog ? 'Show fewer' : 'Show all ' + d.length + ' sessions') + '</span></span></button>' : '';
+    return '<div class="card flush">' + rows + more + '</div>';
+  }
+
   RENDER.progress = function () {
-    var m = S.measure, fs = foodStats(), html = '<div class="topbar"><span></span></div><h1 class="large-title">Progress</h1>';
+    var m = S.measure, html = '<div class="topbar"><span></span></div><h1 class="large-title">Progress</h1>';
+    html += summaryHero();
+    html += '<h2 class="section-label">Activity calendar</h2>' + monthCalendar();
+    html += '<h2 class="section-label">Muscle balance</h2>' + muscleBalanceCard();
+    html += '<h2 class="section-label">Strength levels &amp; PRs</h2>' + strengthLevelsCard();
+    html += '<h2 class="section-label">Workout history</h2>' + workoutLogCard();
+    html += '<h2 class="section-label">Sessions per week</h2><div class="card">' + weeksChart() + '</div>';
+    html += '<h2 class="section-label">Body measurements</h2>';
     if (m.length) {
       var f = m[0], l = m[m.length - 1];
       var dw = l.waistCm - f.waistCm, da = l.armCm - f.armCm, dk = l.weightKg - f.weightKg;
@@ -573,22 +810,53 @@
         return '<div class="metric"><div class="k">' + k + '</div><div class="v">' + v.toFixed(1) + ' <small>' + unit + '</small></div><div class="d ' + (m.length > 1 ? cls(d, good) : 'flat') + '">' + (m.length > 1 ? signed(d, unit) : 'start') + '</div></div>';
       };
       html += '<div class="metrics">' + metric('Waist', l.waistCm, 'cm', dw, -1) + metric('Arm', l.armCm, 'cm', da, 1) + metric('Weight', l.weightKg, 'kg', dk, 0) + '</div>';
-      var tip = foodTip(fs, dw, da, m.length);
       html += '<div class="card"><div class="meaning">' + esc(meaning(dw, da, dk, m.length, daysBetween(f.date, l.date) / 7)) + '</div>' +
-        (tip ? '<div class="food-tip">🍽️ ' + esc(tip) + '</div>' : '') +
         '<div class="muted small" style="margin-top:4px">' + (m.length > 1 ? 'Change since ' + shortDate(f.date) + ' · ' + plural(m.length, 'measurement') : 'Measured ' + shortDate(f.date)) + '</div></div>';
     }
-    html += '<h2 class="section-label">Food · last 7 days</h2>' + foodCard(fs);
-    html += '<h2 class="section-label">Sessions per week</h2><div class="card">' + weeksChart() + '</div>';
     var due = measureDue();
     html += '<button class="btn-primary" data-act="go" data-to="measure">' + (due > 0 ? 'Re-measure · in ' + plural(due, 'day') : 'Re-measure · due now') + '</button>';
     if (m.length) {
-      html += '<h2 class="section-label">History</h2><div class="card flush">' + m.map(function (x, i) {
+      html += '<h2 class="section-label">Measurement log</h2><div class="card flush">' + m.map(function (x, i) {
         return '<button class="row" data-act="medit" data-i="' + i + '"><span class="row-main"><span class="row-title">' + esc(longDate(x.date)) + (i === 0 ? ' <span class="pill">start</span>' : '') + '</span>' +
           '<span class="row-sub">Waist ' + x.waistCm.toFixed(1) + ' · Arm ' + x.armCm.toFixed(1) + ' cm · ' + x.weightKg.toFixed(1) + ' kg</span></span><span class="chev"></span></button>';
       }).reverse().join('') + '</div><div class="note">Tap a measurement to correct or delete it.</div>';
     }
     $('s-progress').innerHTML = html;
+  };
+
+  ACTIONS['cal-prev'] = function () { progCalOffset--; rerender(); };
+  ACTIONS['cal-next'] = function () { if (progCalOffset < 0) { progCalOffset++; rerender(); } };
+  ACTIONS['prog-ex'] = function (b) { go('howto', { id: b.dataset.id, back: 'progress' }); };
+  ACTIONS['prog-ex-toggle'] = function () { progShowAllEx = !progShowAllEx; rerender(); };
+  ACTIONS['prog-log-toggle'] = function () { progShowAllLog = !progShowAllLog; rerender(); };
+  ACTIONS.sview = function (b) {
+    var id = b.dataset.id, s = S.sessions.filter(function (x) { return x.id === id; })[0];
+    if (!s) return;
+    var rows = (s.exercises || []).map(function (r) {
+      var ex = EX[r.id];
+      var name = ex ? ex.name : r.id;
+      var unit = ex && ex.unit === 'sec' ? ' s' : '';
+      return '<div class="row"><span class="row-main"><span class="row-title">' + esc(name) + '</span>' +
+        '<span class="row-sub">' + (r.level >= 5 ? 'Max' : 'L' + r.level) + (ex ? ' · ' + esc(LEVEL.name(ex, r.level)) : '') + '</span></span>' +
+        '<span class="row-right">' + r.reps.join(' · ') + unit + '</span></div>';
+    }).join('');
+    openSheet('<div class="sheet-head"><h2>' + esc(modeLabel(s.type)) + '</h2><span class="muted small">' + esc(longDate(s.date)) + ' · ' + mmss(s.durationSec || 0) + '</span></div>' +
+      '<div class="card flush">' + rows + '</div>' +
+      '<button class="btn-text danger" style="width:100%" data-act="sdelete" data-id="' + esc(s.id) + '">Delete this workout</button>');
+  };
+  ACTIONS.sdelete = function (b) {
+    var id = b.dataset.id;
+    dialog({
+      title: 'Delete workout?',
+      text: 'This workout will be removed from your history. This can’t be undone.',
+      buttons: [
+        { label: 'Delete', danger: true, fn: function () {
+          S.sessions = S.sessions.filter(function (x) { return x.id !== id; });
+          save('sessions'); closeSheet(); rerender(); toast('Workout deleted');
+        } },
+        { label: 'Cancel', bold: true }
+      ]
+    });
   };
 
   /* ---------- edit / delete a past measurement ---------- */
@@ -602,11 +870,9 @@
       (S.measure.length > 1 ? '<button class="btn-text danger" style="width:100%" data-act="mdelete">Delete this measurement</button>' : ''));
   };
   function afterMeasureChange(msg) {
-    var before = { k: S.settings.kcalTarget, p: S.settings.proteinTarget };
     save('measure');
-    var tg = recalcTargets();
     closeSheet(); rerender();
-    toast(before.k !== tg.kcal || before.p !== tg.protein ? msg + '. Targets updated: ' + fmt(tg.kcal) + ' kcal · ' + tg.protein + ' g' : msg);
+    toast(msg);
   }
   ACTIONS.meditsave = function () {
     var x = S.measure[mEditIdx]; if (!x) return;
@@ -669,27 +935,23 @@
     var last = S.measure[S.measure.length - 1];
     if (last && last.date === t) S.measure[S.measure.length - 1] = entry; else S.measure.push(entry);
     save('measure');
-    return recalcTargets();
   }
   ACTIONS.msave = function () {
-    var before = { k: S.settings.kcalTarget, p: S.settings.proteinTarget };
-    var tg = saveMeasurement();
+    saveMeasurement();
     go('progress');
-    toast(before.k !== tg.kcal || before.p !== tg.protein ? 'Saved. Targets updated: ' + fmt(tg.kcal) + ' kcal · ' + tg.protein + ' g' : 'Measurements saved');
+    toast('Measurements saved');
   };
 
   RENDER.setup = function () {
     if (!mtmp) mtmp = freshTmp();
-    var p = S.profile;
     $('s-setup').innerHTML = '<div style="height:24px"></div><h1 class="large-title">Welcome to Home Reps</h1>' +
       '<p class="muted" style="margin:-6px 0 16px">One minute of setup, once. After this: open, tap Start.</p>' +
-      '<h2 class="section-label">About you</h2><div class="card flush">' + profileRows() + '</div>' +
       '<h2 class="section-label">Starting measurements</h2>' + measureRows() + '<div style="height:12px"></div>' + TIP +
       '<button class="btn-primary huge" data-act="setupdone">Save and start</button>';
   };
   ACTIONS.setupdone = function () {
     saveMeasurement();
-    S.settings.onboarded = true; save('settings'); save('profile');
+    S.settings.onboarded = true; save('settings');
     mtmp = null;
     go('today');
   };
@@ -697,39 +959,11 @@
   /* =========================================================
      Settings
      ========================================================= */
-  function profileRows() {
-    var p = S.profile;
-    return '<div class="m-row"><span class="lbl">Age</span><div class="stepper"><button class="step-btn sm" data-act="pstep" data-k="age" data-d="-1">−</button><span class="step-val sm" id="p-age">' + p.age + '</span><button class="step-btn sm" data-act="pstep" data-k="age" data-d="1">+</button></div></div>' +
-      '<div class="m-row"><span class="lbl">Height</span><div class="stepper"><button class="step-btn sm" data-act="pstep" data-k="heightCm" data-d="-1">−</button><span class="step-val sm" id="p-heightCm">' + p.heightCm + ' cm</span><button class="step-btn sm" data-act="pstep" data-k="heightCm" data-d="1">+</button></div></div>' +
-      '<div class="set-block"><div class="lbl" style="margin-bottom:8px">Activity (outside workouts)</div>' +
-      seg('activity', Object.keys(ACTIVITY).map(function (k) { return [k, ACTIVITY[k][1]]; }), p.activity) + '</div>';
-  }
-  ACTIONS.pstep = function (b) {
-    var k = b.dataset.k, p = S.profile;
-    p[k] = k === 'age' ? clamp(p[k] + Number(b.dataset.d), 14, 90) : clamp(p[k] + Number(b.dataset.d), 120, 230);
-    save('profile');
-    $('p-' + k).textContent = p[k] + (k === 'heightCm' ? ' cm' : '');
-    if (current === 'settings') { recalcTargets(); updateTargetVals(); }
-  };
-  ACTIONS.activity = function (b) {
-    S.profile.activity = b.dataset.v; save('profile');
-    if (current === 'settings') { recalcTargets(); } rerender();
-  };
-  function updateTargetVals() {
-    var a = $('t-kcal'), b = $('t-prot');
-    if (a) a.textContent = fmt(S.settings.kcalTarget) + ' kcal';
-    if (b) b.textContent = S.settings.proteinTarget + ' g';
-  }
   RENDER.settings = function () {
-    var st = S.settings, tg = HR.targets();
+    var st = S.settings;
     $('s-settings').innerHTML = '<div class="topbar"><button class="nav-btn" data-act="go" data-to="today">‹ Today</button><span class="title-sm">Settings</span><span style="width:44px"></span></div>' +
       '<h1 class="large-title">Settings</h1>' +
       '<h2 class="section-label">Appearance</h2><div class="card">' + seg('theme', [['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']], st.theme) + '</div>' +
-      '<h2 class="section-label">Daily targets</h2><div class="card flush">' +
-      '<div class="m-row"><span class="lbl">Calories</span><div class="stepper"><button class="step-btn sm" data-act="tstep" data-k="kcalTarget" data-d="-50">−</button><span class="step-val sm" id="t-kcal">' + fmt(tg.kcal) + ' kcal</span><button class="step-btn sm" data-act="tstep" data-k="kcalTarget" data-d="50">+</button></div></div>' +
-      '<div class="m-row"><span class="lbl">Protein</span><div class="stepper"><button class="step-btn sm" data-act="tstep" data-k="proteinTarget" data-d="-5">−</button><span class="step-val sm" id="t-prot">' + tg.protein + ' g</span><button class="step-btn sm" data-act="tstep" data-k="proteinTarget" data-d="5">+</button></div></div>' +
-      profileRows() + '</div>' +
-      '<div class="note">Calories = TDEE (Mifflin-St Jeor) − 300. Protein = 1.6 g × body weight. Both are recalculated each time you save a new weight.</div>' +
       '<h2 class="section-label">Reminders</h2><div class="card flush"><button class="row link" data-act="ics"><span class="row-main"><span class="row-title">Add 3 weekly workouts to Calendar</span></span></button></div>' +
       '<div class="note">Adds “Workout” on Mon, Wed and Fri at 19:00 with a 15-minute alert. Drag them to any day in the Calendar app.</div>' +
       '<h2 class="section-label">Backup</h2><div class="card flush"><button class="row link" data-act="export"><span class="row-main"><span class="row-title">Export backup</span></span></button>' +
@@ -738,11 +972,6 @@
       '<div class="note" style="text-align:center;margin-top:24px">Home Reps ' + VERSION + '</div>';
   };
   ACTIONS.theme = function (b) { S.settings.theme = b.dataset.v; save('settings'); applyTheme(); rerender(); };
-  ACTIONS.tstep = function (b) {
-    var k = b.dataset.k, st = S.settings;
-    st[k] = k === 'kcalTarget' ? clamp(st[k] + Number(b.dataset.d), 1200, 5000) : clamp(st[k] + Number(b.dataset.d), 40, 300);
-    save('settings'); updateTargetVals();
-  };
 
   /* ---------- share or download a file ---------- */
   function shareOrDownload(name, text, mime) {
@@ -823,7 +1052,6 @@
   function init() {
     loadAll();
     applyTheme();
-    HR.targets();
     if (!S.settings.onboarded || !S.measure.length) go('setup');
     else go('today');
     if ('serviceWorker' in navigator && location.protocol !== 'file:') {

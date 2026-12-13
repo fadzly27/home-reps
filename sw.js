@@ -1,15 +1,13 @@
 /* Home Reps — service worker
    Bump CACHE (hr-v1 → hr-v2 …) whenever you change any file. */
-var CACHE = 'hr-v4';
+var CACHE = 'hr-v7';
 var RUNTIME = 'hr-runtime';
 var ASSETS = [
   './',
   'index.html',
   'style.css',
-  'foods.js',
   'exercises.js',
   'app.js',
-  'meals.js',
   'manifest.json',
   'icons/icon-180.png',
   'icons/icon-192.png',
